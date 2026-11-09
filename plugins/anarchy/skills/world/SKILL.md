@@ -134,8 +134,10 @@ while let Some((id, (mut pos, vel))) = query.next()? {
 }
 ```
 
-- `next()` returns `anyhow::Result<Option<(EntityID, Output)>>`. It is not an `Iterator`,
-  so use `while let`.
+- `next()` returns `anyhow::Result<Option<(EntityID, Output)>>`, so use `while let` with it.
+- `iter()` gives an `Iterator<Item = (EntityID, Output)>` over the rest of the query, for
+  `for` loops and adapters (`query.iter().map(|(id, _)| id).collect::<Vec<_>>()`). It stops
+  at the first error, so use `next()` when the error matters.
 - Each component is borrowed as it is handed out (as a `Ref<A>` or `Mut<A>`) and released
   when its guard drops. Don't collect guards into a `Vec` if another thread may need the
   same components.

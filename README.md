@@ -235,6 +235,14 @@ while let Some((entity, (position, mut velocity))) = query.next()? {
 }
 ```
 
+`iter()` turns the rest of a query into an `Iterator`, for `for` loops and adapters. It stops
+at the first error, so use `next()` when you need to see it.
+
+```rust
+let mut query = Query::<&Position>::new(&world);
+let ids: Vec<EntityID> = query.iter().map(|(entity, _)| entity).collect();
+```
+
 Inside a system, take the query as a parameter with `'static` references, as in the
 [quick example](#quick-example).
 

@@ -74,10 +74,73 @@ impl <QG: QueryGroup> Query<QG> {
             self.current = Some(Walk { table, plan, next: 0 });
         }
     }
+
+    /// An iterator over the remaining entities and their components, for `for` loops and
+    /// iterator adapters.  Stops at the end, or at the first error [`next`](Self::next)
+    /// would return, so use `next` directly when the error matters.
+    pub fn iter(&mut self) -> impl Iterator<Item = (EntityID, QG::Output)> + '_ {
+        std::iter::from_fn(move || self.next().ok().flatten())
+    }
 }
 
 impl <QG: QueryGroup> SystemParam for Query<QG> {
     fn extract(world: &World, _exec_state: &SharedExecutionState, _system: SystemKey) -> anyhow::Result<Self> {
         Ok(Self::new(world))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::*;
+    use crate::worlds::test_support::*;
+
+    #[test]
+    fn iter_visits_every_matching_entity() {
+        let world = World::default();
+        world.insert(1, comps(vec![Box::new(A(1)), Box::new(B(10))]));
+        world.insert(2, comps(vec![Box::new(A(2))]));
+        world.insert(3, comps(vec![Box::new(B(30))]));
+
+        let mut query = Query::<&A>::new(&world);
+        let mut seen = query.iter().map(|(id, a)| (id, a.0)).collect::<Vec<_>>();
+        seen.sort();
+        assert_eq!(seen, [(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn iter_hands_out_mutable_guards() {
+        let world = World::default();
+        world.insert(1, comps(vec![Box::new(A(1)), Box::new(B(10))]));
+        world.insert(2, comps(vec![Box::new(A(2)), Box::new(B(20))]));
+
+        for (_, (mut a, b)) in Query::<(&mut A, &B)>::new(&world).iter() {
+            a.0 += b.0;
+        }
+        assert_eq!(world.get::<&A>(1).unwrap().unwrap().0, 11);
+        assert_eq!(world.get::<&A>(2).unwrap().unwrap().0, 22);
+    }
+
+    #[test]
+    fn iter_resumes_where_next_left_off() {
+        let world = World::default();
+        for id in 1..=3 { world.insert(id, comps(vec![Box::new(A(id as u32))])); }
+
+        let mut query = Query::<&A>::new(&world);
+        let first = query.next().unwrap().map(|(id, _)| id);
+        assert!(first.is_some());
+        assert_eq!(query.iter().count(), 2);
+        assert!(query.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn iter_stops_on_error() {
+        let world = World::default();
+        world.insert(1, comps(vec![Box::new(A(1))]));
+        world.insert(2, comps(vec![Box::new(A(2))]));
+
+        // a table without B makes next error, so iter yields nothing
+        let tables_without_b = || Query::<&B>::from_iter(world.raw_query(ids(&[A::id()])));
+        assert!(tables_without_b().next().is_err());
+        assert_eq!(tables_without_b().iter().count(), 0);
     }
 }
