@@ -1,6 +1,7 @@
 //! Running async tasks from a world, and collecting their results in systems.
 //!
-//! Run with `cargo run --example async_tasks`.
+//! Run with `cargo run --example async_tasks`. On wasm, tasks run on the JS event loop, so
+//! `main` awaits them instead of blocking, and gives the event loop a turn between frames.
 
 use std::{fmt, time::Duration};
 
@@ -40,7 +41,15 @@ struct LoadedEnemies(Option<u32>);
 /// Stand-in for reading a file or calling a server.
 async fn load_level(name: &str) -> anyhow::Result<u32> {
     // This blocks one of the runtime's threads. Real tasks should `.await` instead.
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::sleep(Duration::from_millis(50));
+    #[cfg(target_arch = "wasm32")]
+    {
+        // tasks must be `Send`, and JS futures aren't
+        let timer = gloo_timers::future::sleep(Duration::from_millis(50));
+        send_wrapper::SendWrapper::new(timer).await;
+    }
+
     anyhow::ensure!(name == "dungeon", "no level named {name}");
     Ok(3)
 }
@@ -73,42 +82,66 @@ fn finish_loading(world: World, mut load: ResMut<LevelLoad>, mut loaded: ResMut<
     }
 }
 
+/// Builds the graph that loads the level.
+fn loading_graph() -> anyhow::Result<SystemGraph> {
+    let mut graph = SystemGraph::new();
+    graph.append_system(start_loading, SystemInstruction::default(), std::iter::empty())?;
+    graph.append_system(finish_loading, after(start_loading), std::iter::empty())?;
+    Ok(graph)
+}
+
+/// Counts the enemies in the world.
+fn count_enemies(world: &World) -> anyhow::Result<u32> {
+    let mut enemies = 0;
+    let mut query = Query::<&Enemy>::new(world);
+    while query.next()?.is_some() { enemies += 1; }
+    Ok(enemies)
+}
+
+/// Blocks until a task is done. Native only, as this would stop tasks from running on wasm.
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for<T>(mut task: AsyncTask<T>) -> anyhow::Result<T> {
+    loop {
+        if let Some(result) = task.try_join() { return result }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Runs each kind of async task in turn.
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> anyhow::Result<()> {
     let world = World::default();
 
     // Optional, the first `submit_async_task` makes a runtime with 2 threads otherwise.
     world.insert_resource(AsyncWorldTasks::new(4)?);
 
-    // Tasks get their own handle to the world. `join` blocks until the task is done.
+    // Tasks get their own handle to the world.
     let task = world.submit_async_task(|world| async move {
         world.spawn(EntityBuilder::new().push(Enemy(100)))
     })?;
-    let boss = task.join()?;
+    let boss = wait_for(task)?;
     println!("a task spawned entity {boss}");
     assert_eq!(world.get::<&Enemy>(boss)?.map(|enemy| enemy.0), Some(100));
     world.remove(boss);
 
-    // Tasks can start and wait for other tasks. Use `.await` there, as `join` would panic.
+    // Tasks can start and wait for other tasks. Use `.await` there, never block.
     let task = world.submit_async_task(|world| async move {
         let first = world.submit_async_task(|_world| async { 1 })?;
         let second = world.submit_async_task(|_world| async { 2 })?;
         anyhow::Ok(first.await? + second.await?)
     })?;
-    let total = task.join()??;
+    let total = wait_for(task)??;
     println!("two tasks added up to {total}");
     assert_eq!(total, 3);
 
-    // A cancelled task stops at its next `.await`, and joining it is an error.
+    // A cancelled task stops at its next `.await`, and its result is an error.
     let task = world.submit_async_task(|_world| std::future::pending::<()>())?;
     task.cancel();
-    assert!(task.join().is_err());
+    assert!(wait_for(task).is_err());
 
     // Systems aren't async, so one starts the task and another checks on it each run.
     world.insert_resource(LoadedEnemies(None));
-    let mut graph = SystemGraph::new();
-    graph.append_system(start_loading, SystemInstruction::default(), std::iter::empty())?;
-    graph.append_system(finish_loading, after(start_loading), std::iter::empty())?;
+    let graph = loading_graph()?;
 
     // Keep running until the level is in, giving up after a few seconds.
     let executor = SingleThreadedExecutor::new();
@@ -122,11 +155,46 @@ fn main() -> anyhow::Result<()> {
     println!("level loaded after {runs} runs");
 
     // The enemies the level asked for are now in the world.
-    let mut enemies = 0;
-    let mut query = Query::<&Enemy>::new(&world);
-    while query.next()?.is_some() { enemies += 1; }
+    let enemies = count_enemies(&world)?;
     println!("{enemies} enemies spawned");
     assert_eq!(enemies, 3);
+
+    Ok(())
+}
+
+/// Runs the async version of the example on the JS event loop.
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    wasm_bindgen_futures::spawn_local(async {
+        if let Err(error) = run().await { panic!("{error:#}") }
+    });
+}
+
+/// Awaits a task, then loads the level with one run of the systems per frame.
+#[cfg(target_arch = "wasm32")]
+async fn run() -> anyhow::Result<()> {
+    let world = World::default();
+
+    // Blocking the only thread would stop the task too, so await it instead.
+    let task = world.submit_async_task(|world| async move {
+        world.spawn(EntityBuilder::new().push(Enemy(100)))
+    })?;
+    let boss = task.await?;
+    assert_eq!(world.get::<&Enemy>(boss)?.map(|enemy| enemy.0), Some(100));
+    world.remove(boss);
+
+    // Tasks only run between frames. A real app would use `requestAnimationFrame` here.
+    world.insert_resource(LoadedEnemies(None));
+    let graph = loading_graph()?;
+    let executor = SingleThreadedExecutor::new();
+    let mut runs = 0;
+    while world.resource::<LoadedEnemies>()?.0.is_none() {
+        anyhow::ensure!(runs < 500, "the level never loaded");
+        executor.run(&world, &graph)?;
+        runs += 1;
+        gloo_timers::future::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(count_enemies(&world)?, 3);
 
     Ok(())
 }

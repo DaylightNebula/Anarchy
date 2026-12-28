@@ -23,6 +23,7 @@ be shared across threads.
   - [Systems and scheduling](#systems-and-scheduling)
   - [Running systems](#running-systems)
   - [Events](#events)
+  - [Async tasks](#async-tasks)
   - [Reflection](#reflection)
   - [Scenes](#scenes)
   - [Sockets and the CLI](#sockets-and-the-cli)
@@ -62,6 +63,8 @@ be shared across threads.
   executor threads help finish it.
 - **Events.** `Event<E>` sends events that every system reads exactly once, as long as it
   runs within a second of the send.
+- **Async tasks.** `World::submit_async_task` runs a future in the background, on a tokio
+  runtime or on the web's own event loop, and systems collect its result when it is done.
 
 **Reflection and scenes**
 
@@ -145,7 +148,7 @@ A similar example is a doctest in the crate docs (`src/lib.rs`), so it is checke
 | [`hierarchy`](examples/hierarchy.rs) | Parent and child links, ancestor and descendant walks, entity handles, recursive despawn |
 | [`systems`](examples/systems.rs) | Function systems, `before`/`after`/pins/metadata tags, custom `SystemParam`s, hand-written systems |
 | [`events`](examples/events.rs) | Sending and reading events between systems and from outside them |
-| [`async_tasks`](examples/async_tasks.rs) | Running async tasks from a world, awaiting and cancelling them, collecting results in a system (native only) |
+| [`async_tasks`](examples/async_tasks.rs) | Running async tasks from a world, awaiting and cancelling them, collecting results in a system |
 | [`multithreaded`](examples/multithreaded.rs) | `MultiThreadedExecutor`, stopping it from a system, sharing work with `ParIter` (native only) |
 | [`reflection`](examples/reflection.rs) | `#[derive(Reflect)]`, values, paths, `TypeInfo`, the registry, editing a world by path, `ReflectEdit` |
 | [`scenes`](examples/scenes.rs) | Text scenes, `scene!`, `SceneLibrary` inheritance, saving a world and loading it back |
@@ -485,6 +488,36 @@ use std::time::Duration;
 world.insert_resource(EventQueue::<Damage>::with_lifetime(Duration::from_millis(250)));
 ```
 
+### Async tasks
+
+`submit_async_task` starts a future with its own handle to the world, and returns an
+`AsyncTask` to check on it. Keep the task in a resource to collect its result from a system,
+as [`examples/async_tasks.rs`](examples/async_tasks.rs) does:
+
+```rust,ignore
+let mut task = world.submit_async_task(|world| async move { load_level(&world).await })?;
+
+if let Some(level) = task.try_join() { /* finished, or failed */ }   // never blocks
+let level = task.await?;                                             // from async code
+```
+
+There is no blocking join, since it could never work on the web. The docs of
+`AsyncTask::try_join` show how to wait for a task from a plain thread on native.
+
+Tasks run on 2 threads by default. Insert `AsyncWorldTasks::new(threads)?` as a resource
+first to change that. Don't hold a component or resource guard across an `.await`, since
+systems that want the same data wait until it is dropped.
+
+**On the web**, tasks share the page's only thread, through the JS event loop:
+
+- They only make progress between frames, so the main loop has to return to the event loop,
+  for example with `requestAnimationFrame`. Heavy work in a task still freezes the page.
+- Waiting in a loop for a task stops it from ever finishing. A guard held across an
+  `.await` can hang the page for the same reason.
+- Tokio's timers and IO don't work there. Use crates such as `gloo-timers` and `gloo-net`.
+- Futures must be `Send`, as on native, but JS futures aren't. Wrap them in
+  `send_wrapper::SendWrapper` (with its `futures` feature) to await them in a task.
+
 ### Reflection
 
 `#[derive(Reflect)]` makes a type's fields readable and writable at runtime without
@@ -692,6 +725,7 @@ anarchy -a unix:/tmp/game.sock              # an interactive shell; `help` lists
 | Resources | `Resource`, `ResourceMeta`, `Res`, `ResMut`, `#[derive(Resource)]` | One value per type. Code outside systems uses `World::resource` and `World::resource_mut`. |
 | Hierarchy | `Hierarchy`, `Children` | Parent and child links by id, also a system param. |
 | Events | `Event`, `EventQueue`, `EVENT_LIFETIME` | Each system has its own read cursor and sees its own events too. `World::send_event` sends from outside systems. |
+| Async tasks | `AsyncTaskCreator`, `AsyncTask`, `AsyncWorldTasks` | Submit with `World::submit_async_task`. Runs on tokio, or on the JS event loop on wasm. |
 | Tables | `ChunkedTable`, `RawComponent` | One table per exact set of components, each component a column of raw bytes. Queried per row or per slice. `Table` and `SingleLinkedListTable` are the old storage, kept for benchmarks. |
 | Queries | `Query`, `QueryGroup`, `QueryComponent`, `Ref`, `Mut`, `ComponentRef`, `ComponentMut` | Terms are `&A`, `&mut A`, `Option<&A>` and `Option<&mut A>`, or tuples of up to 8 of them. |
 | Systems | `System`, `IntoSystem`, `SystemParam` | Functions taking up to 16 `SystemParam`s. |
