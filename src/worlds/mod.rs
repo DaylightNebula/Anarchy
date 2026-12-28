@@ -7,10 +7,12 @@ use mutual::{CastableSharedData, DashMap, MutCastGuard, MutGuard, RefCastGuard, 
 
 use crate::{Bundle, ChunkedTable, ComponentID, ComponentIDGroup, ComponentInfo, ComponentMut, ComponentRef, DynComponents, DynResource, EntityBuilder, EntityID, EventQueue, Hierarchy, QueryGroup, Resource, ResourceID, ResourceMeta, tables::chunked::unbox};
 
+pub mod r#async;
 pub mod handle;
 pub mod indexed;
 pub mod list;
 
+pub use r#async::*;
 pub use handle::*;
 pub use indexed::*;
 pub use list::*;

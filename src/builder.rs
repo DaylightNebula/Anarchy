@@ -14,11 +14,22 @@ pub fn next_entity_id() -> u64 {
 /// Create a new entity builder.
 ///
 /// ```rust
-/// world.spawn(
+/// use anarchy::*;
+///
+/// #[derive(Debug, Component)]
+/// struct TestComponentA;
+///
+/// #[derive(Debug, Component)]
+/// struct TestComponentB { id: u32 }
+///
+/// let world = World::default();
+/// let entity = world.spawn(
 ///     EntityBuilder::new()
-///         .add(TestComponentA)
-///         .add(TestComponentB { id: 3 })
+///         .push(TestComponentA)
+///         .push(TestComponentB { id: 3 })
 /// );
+///
+/// assert_eq!(world.get::<&TestComponentB>(entity).unwrap().unwrap().id, 3);
 /// ```
 #[derive(Debug)]
 pub struct EntityBuilder {
