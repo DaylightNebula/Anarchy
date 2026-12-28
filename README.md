@@ -145,6 +145,7 @@ A similar example is a doctest in the crate docs (`src/lib.rs`), so it is checke
 | [`hierarchy`](examples/hierarchy.rs) | Parent and child links, ancestor and descendant walks, entity handles, recursive despawn |
 | [`systems`](examples/systems.rs) | Function systems, `before`/`after`/pins/metadata tags, custom `SystemParam`s, hand-written systems |
 | [`events`](examples/events.rs) | Sending and reading events between systems and from outside them |
+| [`async_tasks`](examples/async_tasks.rs) | Running async tasks from a world, awaiting and cancelling them, collecting results in a system (native only) |
 | [`multithreaded`](examples/multithreaded.rs) | `MultiThreadedExecutor`, stopping it from a system, sharing work with `ParIter` (native only) |
 | [`reflection`](examples/reflection.rs) | `#[derive(Reflect)]`, values, paths, `TypeInfo`, the registry, editing a world by path, `ReflectEdit` |
 | [`scenes`](examples/scenes.rs) | Text scenes, `scene!`, `SceneLibrary` inheritance, saving a world and loading it back |
