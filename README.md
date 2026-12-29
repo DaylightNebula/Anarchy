@@ -148,7 +148,7 @@ A similar example is a doctest in the crate docs (`src/lib.rs`), so it is checke
 | [`hierarchy`](examples/hierarchy.rs) | Parent and child links, ancestor and descendant walks, entity handles, recursive despawn |
 | [`systems`](examples/systems.rs) | Function systems, `before`/`after`/pins/metadata tags, custom `SystemParam`s, hand-written systems |
 | [`events`](examples/events.rs) | Sending and reading events between systems and from outside them |
-| [`async_tasks`](examples/async_tasks.rs) | Running async tasks from a world, awaiting and cancelling them, collecting results in a system |
+| [`async_tasks`](examples/async_tasks.rs) | Running async tasks from a world, awaiting and cancelling them, asking them to shut down, collecting results in a system |
 | [`multithreaded`](examples/multithreaded.rs) | `MultiThreadedExecutor`, stopping it from a system, sharing work with `ParIter` (native only) |
 | [`reflection`](examples/reflection.rs) | `#[derive(Reflect)]`, values, paths, `TypeInfo`, the registry, editing a world by path, `ReflectEdit` |
 | [`scenes`](examples/scenes.rs) | Text scenes, `scene!`, `SceneLibrary` inheritance, saving a world and loading it back |
@@ -508,6 +508,24 @@ Tasks run on 2 threads by default. Insert `AsyncWorldTasks::new(threads)?` as a 
 first to change that. Don't hold a component or resource guard across an `.await`, since
 systems that want the same data wait until it is dropped.
 
+A task that runs until the app closes, such as a network loop, should watch
+`shutdown_token`, which gives it a chance to clean up:
+
+```rust,ignore
+let shutdown = world.shutdown_token()?;
+world.submit_async_task(|world| async move {
+    // `None` once shutdown is requested
+    while let Some(packet) = shutdown.run_until_cancelled(socket.recv()).await {
+        handle_packet(&world, packet);
+    }
+    socket.send_disconnect().await;
+})?;
+```
+
+To shut down, call `request_shutdown` on the `AsyncWorldTasks` resource, then wait for its
+`open_tasks` to reach 0 (native only). Use a time limit, since tasks that ignore the token
+keep running. A `child_token` of the token can also stop some tasks early.
+
 **On the web**, tasks share the page's only thread, through the JS event loop:
 
 - They only make progress between frames, so the main loop has to return to the event loop,
@@ -725,7 +743,7 @@ anarchy -a unix:/tmp/game.sock              # an interactive shell; `help` lists
 | Resources | `Resource`, `ResourceMeta`, `Res`, `ResMut`, `#[derive(Resource)]` | One value per type. Code outside systems uses `World::resource` and `World::resource_mut`. |
 | Hierarchy | `Hierarchy`, `Children` | Parent and child links by id, also a system param. |
 | Events | `Event`, `EventQueue`, `EVENT_LIFETIME` | Each system has its own read cursor and sees its own events too. `World::send_event` sends from outside systems. |
-| Async tasks | `AsyncTaskCreator`, `AsyncTask`, `AsyncWorldTasks` | Submit with `World::submit_async_task`. Runs on tokio, or on the JS event loop on wasm. |
+| Async tasks | `AsyncTaskCreator`, `AsyncTask`, `AsyncWorldTasks` | Submit with `World::submit_async_task`, stop with `World::shutdown_token`. Runs on tokio, or on the JS event loop on wasm. |
 | Tables | `ChunkedTable`, `RawComponent` | One table per exact set of components, each component a column of raw bytes. Queried per row or per slice. `Table` and `SingleLinkedListTable` are the old storage, kept for benchmarks. |
 | Queries | `Query`, `QueryGroup`, `QueryComponent`, `Ref`, `Mut`, `ComponentRef`, `ComponentMut` | Terms are `&A`, `&mut A`, `Option<&A>` and `Option<&mut A>`, or tuples of up to 8 of them. |
 | Systems | `System`, `IntoSystem`, `SystemParam` | Functions taking up to 16 `SystemParam`s. |

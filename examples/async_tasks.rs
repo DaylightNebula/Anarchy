@@ -159,6 +159,15 @@ fn main() -> anyhow::Result<()> {
     println!("{enemies} enemies spawned");
     assert_eq!(enemies, 3);
 
+    // A task that runs until the app closes watches the shutdown token, so it can clean up.
+    let shutdown = world.shutdown_token()?;
+    let task = world.submit_async_task(|_world| async move {
+        shutdown.cancelled().await;
+        "disconnected"
+    })?;
+    world.resource::<AsyncWorldTasks>()?.request_shutdown();
+    println!("the network task {}", wait_for(task)?);
+
     Ok(())
 }
 

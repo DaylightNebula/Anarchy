@@ -7,6 +7,7 @@ use tokio::runtime::{Builder, Runtime};
 #[cfg(target_arch = "wasm32")]
 use tokio::task::LocalSet;
 use tokio::task::JoinHandle;
+pub use tokio_util::sync::CancellationToken;
 
 use crate::World;
 
@@ -17,10 +18,12 @@ use crate::World;
 ///
 /// Fields:
 /// * runtime: The runtime that tasks run on (native only)
+/// * shutdown: Cancelled once tasks are asked to finish
 #[derive(Resource, Debug)]
 pub struct AsyncWorldTasks {
     #[cfg(not(target_arch = "wasm32"))]
-    runtime: Runtime
+    runtime: Runtime,
+    shutdown: CancellationToken
 }
 
 impl AsyncWorldTasks {
@@ -34,13 +37,15 @@ impl AsyncWorldTasks {
             .enable_all()
             .build()?;
 
-        Ok(Self { runtime })
+        Ok(Self { runtime, shutdown: CancellationToken::new() })
     }
 
     /// Create a new `AsyncWorldTasks`. Tasks share the page's only thread on wasm, so
     /// `num_threads` does nothing, and this never fails.
     #[cfg(target_arch = "wasm32")]
-    pub fn new(_num_threads: usize) -> anyhow::Result<Self> { Ok(Self {}) }
+    pub fn new(_num_threads: usize) -> anyhow::Result<Self> {
+        Ok(Self { shutdown: CancellationToken::new() })
+    }
 
     /// Submit a task to execute in the internal tokio runtime, or on the JS event loop on wasm.
     pub fn submit<F, Fut, T>(&mut self, world: World, task: F) -> AsyncTask<T>
@@ -62,6 +67,28 @@ impl AsyncWorldTasks {
 
         AsyncTask { handle: Some(handle) }
     }
+
+    /// The number of submitted tasks that haven't finished yet, including ones whose
+    /// `AsyncTask` was dropped. Native only, as nothing can wait for tasks on wasm.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_tasks(&self) -> usize {
+        self.runtime
+            .metrics()
+            .num_alive_tasks()
+    }
+
+    /// Asks every task to finish, by cancelling the token `shutdown_token` returns.
+    ///
+    /// Tasks that don't watch the token aren't affected, and tasks can still be submitted.
+    /// This can't be undone, but calling it again does nothing.
+    pub fn request_shutdown(&self) { self.shutdown.cancel(); }
+
+    /// Returns a token that is cancelled when tasks are asked to finish.
+    ///
+    /// A task that runs until it is told to stop should watch this. Use its `child_token` to
+    /// also be able to stop some tasks early. Cancelling the token itself asks every task to
+    /// finish, like `request_shutdown`.
+    pub fn shutdown_token(&self) -> CancellationToken { self.shutdown.clone() }
 }
 
 /// A wrapper around a join handle for an async task to provide a simple
@@ -153,6 +180,22 @@ pub trait AsyncTaskCreator {
         where F: FnOnce(World) -> Fut,
               Fut: Future<Output = T> + Send + 'static,
               T: Send + 'static;
+
+    /// Get the token that is cancelled when tasks are asked to finish, see
+    /// `AsyncWorldTasks::shutdown_token`. Long running tasks should stop once it is.
+    ///
+    /// # Errors
+    /// * The runtime for async tasks doesn't exist yet and can't be started.
+    fn shutdown_token(&self) -> anyhow::Result<CancellationToken>;
+}
+
+/// Adds an `AsyncWorldTasks` with 2 threads to the world, unless it already has one.
+fn init_async_tasks(world: &World) -> anyhow::Result<()> {
+    if !world.has_resource::<AsyncWorldTasks>() {
+        let tasks = AsyncWorldTasks::new(2)?;
+        world.init_resource_with(|| tasks);
+    }
+    Ok(())
 }
 
 impl AsyncTaskCreator for World {
@@ -161,15 +204,88 @@ impl AsyncTaskCreator for World {
               Fut: Future<Output = T> + Send + 'static,
               T: Send + 'static
     {
-        if !self.has_resource::<AsyncWorldTasks>() {
-            let tasks = AsyncWorldTasks::new(2)?;
-            self.init_resource_with(|| tasks);
-        }
+        init_async_tasks(self)?;
 
         let mut task_resource = self.resource_mut::<AsyncWorldTasks>()
             .context("Failed to get AsyncWorldTasks after insert")?;
 
         let task = task_resource.submit(self.clone(), task);
         Ok(task)
+    }
+
+    fn shutdown_token(&self) -> anyhow::Result<CancellationToken> {
+        init_async_tasks(self)?;
+
+        let tasks = self.resource::<AsyncWorldTasks>()
+            .context("Failed to get AsyncWorldTasks after insert")?;
+        Ok(tasks.shutdown_token())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::{thread::sleep, time::{Duration, Instant}};
+
+    use super::*;
+
+    /// Waits for the world to have `count` open tasks.
+    fn wait_for_open_tasks(world: &World, count: usize) -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let open = world.resource::<AsyncWorldTasks>()?.open_tasks();
+            if open == count { return Ok(()) }
+            anyhow::ensure!(Instant::now() < deadline, "{open} tasks are open, not {count}");
+            sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn open_tasks_counts_dropped_handles_until_they_finish() -> anyhow::Result<()> {
+        let world = World::default();
+        let release = CancellationToken::new();
+        for _ in 0..3 {
+            let release = release.clone();
+            drop(world.submit_async_task(|_world| async move { release.cancelled().await })?);
+        }
+        assert_eq!(world.resource::<AsyncWorldTasks>()?.open_tasks(), 3);
+
+        release.cancel();
+        wait_for_open_tasks(&world, 0)
+    }
+
+    #[test]
+    fn request_shutdown_lets_watching_tasks_clean_up() -> anyhow::Result<()> {
+        let world = World::default();
+        let shutdown = world.shutdown_token()?;
+        let mut watching = world.submit_async_task(|_world| async move {
+            shutdown.cancelled().await;
+            "cleaned up"
+        })?;
+        let ignoring = world.submit_async_task(|_world| std::future::pending::<()>())?;
+        assert!(watching.try_join().is_none());
+
+        // only the task that ignores the token is left
+        world.resource::<AsyncWorldTasks>()?.request_shutdown();
+        wait_for_open_tasks(&world, 1)?;
+        assert_eq!(watching.try_join().context("task is still running")??, "cleaned up");
+        assert!(!ignoring.is_finished());
+
+        // tasks that start late see the request too
+        assert!(world.shutdown_token()?.is_cancelled());
+        ignoring.cancel();
+        wait_for_open_tasks(&world, 0)
+    }
+
+    #[test]
+    fn child_tokens_stop_without_a_shutdown() -> anyhow::Result<()> {
+        let world = World::default();
+        let child = world.shutdown_token()?.child_token();
+        child.cancel();
+        assert!(!world.shutdown_token()?.is_cancelled());
+
+        let child = world.shutdown_token()?.child_token();
+        world.resource::<AsyncWorldTasks>()?.request_shutdown();
+        assert!(child.is_cancelled());
+        Ok(())
     }
 }
