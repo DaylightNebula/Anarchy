@@ -3,11 +3,13 @@ use std::{pin::Pin, task::{Context as TaskContext, Poll, Waker}};
 use anarchy_macros::Resource;
 use anyhow::Context;
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 #[cfg(target_arch = "wasm32")]
 use tokio::task::LocalSet;
 use tokio::task::JoinHandle;
 pub use tokio_util::sync::CancellationToken;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio_util::task::TaskTracker;
 
 use crate::World;
 
@@ -17,12 +19,18 @@ use crate::World;
 /// while the app isn't running, so return to the event loop between frames.
 ///
 /// Fields:
-/// * runtime: The runtime that tasks run on (native only)
+/// * handle: The runtime that tasks run on (native only)
+/// * owned: That runtime, if it was made by `new` and so stops with this (native only)
+/// * tracker: Counts the submitted tasks that are still open (native only)
 /// * shutdown: Cancelled once tasks are asked to finish
 #[derive(Resource, Debug)]
 pub struct AsyncWorldTasks {
     #[cfg(not(target_arch = "wasm32"))]
-    runtime: Runtime,
+    handle: Handle,
+    #[cfg(not(target_arch = "wasm32"))]
+    owned: Option<Runtime>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tracker: TaskTracker,
     shutdown: CancellationToken
 }
 
@@ -37,7 +45,21 @@ impl AsyncWorldTasks {
             .enable_all()
             .build()?;
 
-        Ok(Self { runtime, shutdown: CancellationToken::new() })
+        let mut tasks = Self::from_handle(runtime.handle().clone());
+        tasks.owned = Some(runtime);
+        Ok(tasks)
+    }
+
+    /// Create a new `AsyncWorldTasks` that runs its tasks on a runtime owned by someone else.
+    ///
+    /// That runtime must outlive the tasks. Dropping this asks them to finish, but doesn't
+    /// stop them.
+    ///
+    /// # Parameters
+    /// * handle: The runtime to run tasks on.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_handle(handle: Handle) -> Self {
+        Self { handle, owned: None, tracker: TaskTracker::new(), shutdown: CancellationToken::new() }
     }
 
     /// Create a new `AsyncWorldTasks`. Tasks share the page's only thread on wasm, so
@@ -54,7 +76,7 @@ impl AsyncWorldTasks {
               T: Send + 'static
     {
         #[cfg(not(target_arch = "wasm32"))]
-        let handle = self.runtime.spawn(task(world));
+        let handle = self.tracker.spawn_on(task(world), &self.handle);
 
         // the JS event loop drives the task, as wasm has no worker threads
         #[cfg(target_arch = "wasm32")]
@@ -72,9 +94,7 @@ impl AsyncWorldTasks {
     /// `AsyncTask` was dropped. Native only, as nothing can wait for tasks on wasm.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_tasks(&self) -> usize {
-        self.runtime
-            .metrics()
-            .num_alive_tasks()
+        self.tracker.len()
     }
 
     /// Asks every task to finish, by cancelling the token `shutdown_token` returns.
@@ -89,6 +109,18 @@ impl AsyncWorldTasks {
     /// also be able to stop some tasks early. Cancelling the token itself asks every task to
     /// finish, like `request_shutdown`.
     pub fn shutdown_token(&self) -> CancellationToken { self.shutdown.clone() }
+}
+
+impl Drop for AsyncWorldTasks {
+    /// Asks tasks to finish, and stops the runtime if this owns it.
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+
+        // tokio panics if a runtime is dropped normally in async code
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(runtime) = self.owned.take()
+            && Handle::try_current().is_ok() { runtime.shutdown_background(); }
+    }
 }
 
 /// A wrapper around a join handle for an async task to provide a simple
@@ -267,6 +299,9 @@ mod tests {
         // only the task that ignores the token is left
         world.resource::<AsyncWorldTasks>()?.request_shutdown();
         wait_for_open_tasks(&world, 1)?;
+
+        // a task stops counting as open just before its result can be read
+        while !watching.is_finished() { sleep(Duration::from_millis(1)); }
         assert_eq!(watching.try_join().context("task is still running")??, "cleaned up");
         assert!(!ignoring.is_finished());
 
@@ -274,6 +309,51 @@ mod tests {
         assert!(world.shutdown_token()?.is_cancelled());
         ignoring.cancel();
         wait_for_open_tasks(&world, 0)
+    }
+
+    /// Makes a world whose tasks run on the returned runtime.
+    fn shared() -> anyhow::Result<(Runtime, World)> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let world = World::default();
+        world.insert_resource(AsyncWorldTasks::from_handle(runtime.handle().clone()));
+        Ok((runtime, world))
+    }
+
+    #[test]
+    fn from_handle_only_counts_its_own_tasks() -> anyhow::Result<()> {
+        let (runtime, world) = shared()?;
+        runtime.spawn(std::future::pending::<()>());
+
+        // the runtime's own task above isn't counted
+        let release = CancellationToken::new();
+        let task = release.clone();
+        world.submit_async_task(|_world| async move { task.cancelled().await })?;
+        assert_eq!(world.resource::<AsyncWorldTasks>()?.open_tasks(), 1);
+        release.cancel();
+        wait_for_open_tasks(&world, 0)
+    }
+
+    #[test]
+    fn dropping_the_world_asks_shared_tasks_to_finish() -> anyhow::Result<()> {
+        let (runtime, world) = shared()?;
+        let shutdown = world.shutdown_token()?;
+        let task = world.submit_async_task(|_world| async move { shutdown.cancelled().await })?;
+        drop(world);
+        runtime.block_on(async { task.await })
+    }
+
+    #[test]
+    fn world_can_be_dropped_in_async_code() -> anyhow::Result<()> {
+        let runtime = Runtime::new()?;
+        runtime.block_on(async {
+            let world = World::default();
+            world.submit_async_task(|_world| async {})?;
+            drop(world);
+            anyhow::Ok(())
+        })
     }
 
     #[test]

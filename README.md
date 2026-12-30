@@ -505,7 +505,9 @@ There is no blocking join, since it could never work on the web. The docs of
 `AsyncTask::try_join` show how to wait for a task from a plain thread on native.
 
 Tasks run on 2 threads by default. Insert `AsyncWorldTasks::new(threads)?` as a resource
-first to change that. Don't hold a component or resource guard across an `.await`, since
+first to change that, or `AsyncWorldTasks::from_handle(handle)` to share a tokio runtime
+your app already has (native only). Dropping the world cancels the shutdown token, but tasks
+on a shared runtime that ignore the token keep running. Don't hold a component or resource guard across an `.await`, since
 systems that want the same data wait until it is dropped.
 
 A task that runs until the app closes, such as a network loop, should watch

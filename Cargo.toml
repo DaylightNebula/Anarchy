@@ -41,6 +41,7 @@ harness = false
 # the JS event loop runs them instead
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "sync"] }
+tokio-util = { version = "0.7.12", features = ["rt"] }
 
 # ahash seeds its hashers through getrandom, which needs its JS backend on the web
 [target.'cfg(target_arch = "wasm32")'.dependencies]
